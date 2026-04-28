@@ -1,0 +1,174 @@
+#!/usr/bin/env bash
+# Global pre-push guard. Wired in via core.hooksPath in ~/.gitconfig so it
+# runs in every repo on this machine.
+#
+# Enforces two symmetric rules based on the destination GitHub org:
+#
+#   1. Destination is on the WORK allowlist:
+#        every commit being pushed must have a @moov.ai author email.
+#        (Blocks personal-email commits from landing in work repos.)
+#
+#   2. Destination is anything else (personal, OSS, random org):
+#        no commit being pushed may have a @moov.ai author email.
+#        (Blocks the past Wiz incident: work-email commits leaking into
+#         a personal repo.)
+#
+# The hook inspects the actual commits in the push range, so it catches
+# mistakes even when the includeIf-based identity switching was bypassed
+# (e.g. repo cloned in the wrong folder, per-repo override, etc.).
+
+set -euo pipefail
+
+WORK_ORGS=(
+    moovai
+    ia-mgcp
+    S-S-Canada-Production-CA3324
+)
+
+WORK_EMAIL_PATTERN='@moov\.ai$'
+ZERO_SHA='0000000000000000000000000000000000000000'
+
+remote_name="${1:-}"
+remote_url="${2:-}"
+
+if [[ -z "$remote_url" ]]; then
+    remote_url="$(git remote get-url "$remote_name" 2>/dev/null || true)"
+fi
+
+if [[ -z "$remote_url" ]]; then
+    echo "pre-push: could not determine remote URL; refusing push." >&2
+    exit 1
+fi
+
+# Parse org/owner from common remote URL shapes:
+#   git@host:org/repo.git
+#   ssh://git@host/org/repo.git
+#   https://[user@]host/org/repo.git
+org=""
+case "$remote_url" in
+    *://*)
+        path="${remote_url#*://}"
+        path="${path#*@}"   # strip optional userinfo
+        path="${path#*/}"   # strip host
+        org="${path%%/*}"
+        ;;
+    *:*)
+        path="${remote_url#*:}"
+        org="${path%%/*}"
+        ;;
+esac
+
+if [[ -z "$org" ]]; then
+    echo "pre-push: could not parse org from remote URL: $remote_url" >&2
+    exit 1
+fi
+
+dest_is_work=0
+for w in "${WORK_ORGS[@]}"; do
+    if [[ "$org" == "$w" ]]; then
+        dest_is_work=1
+        break
+    fi
+done
+
+# Collect every commit the push would advertise to the remote, across all
+# refs in this push. stdin format (one line per ref):
+#   <local_ref> <local_sha> <remote_ref> <remote_sha>
+violating_emails=()
+violating_commits=()
+
+while read -r local_ref local_sha remote_ref remote_sha; do
+    # Branch deletion — nothing to scan.
+    if [[ "$local_sha" == "$ZERO_SHA" ]]; then
+        continue
+    fi
+
+    if [[ "$remote_sha" == "$ZERO_SHA" ]]; then
+        # New ref on the remote: scan commits not already reachable from
+        # any other ref in this remote.
+        range_args=("$local_sha" --not --remotes="$remote_name")
+    else
+        range_args=("${remote_sha}..${local_sha}")
+    fi
+
+    while IFS=$'\t' read -r sha email; do
+        [[ -z "$sha" ]] && continue
+        if (( dest_is_work )); then
+            # Work destination: any non-@moov.ai author is a violation.
+            if [[ ! "$email" =~ $WORK_EMAIL_PATTERN ]]; then
+                violating_commits+=("$sha")
+                violating_emails+=("$email")
+            fi
+        else
+            # Non-work destination: any @moov.ai author is a violation.
+            if [[ "$email" =~ $WORK_EMAIL_PATTERN ]]; then
+                violating_commits+=("$sha")
+                violating_emails+=("$email")
+            fi
+        fi
+    done < <(git log --no-merges --format=$'%H\t%ae' "${range_args[@]}" 2>/dev/null || true)
+done
+
+if (( ${#violating_commits[@]} > 0 )); then
+    {
+        echo "pre-push: BLOCKED."
+        echo "  Remote:      $remote_url"
+        echo "  Destination: org \"$org\" — $( (( dest_is_work )) && echo 'WORK' || echo 'non-work' )"
+        if (( dest_is_work )); then
+            echo "  Reason:      pushing commits authored by a NON-work email"
+            echo "               (e.g. mathd1@gmail.com) into a work org would"
+            echo "               trigger internal identity / compliance flags."
+        else
+            echo "  Reason:      pushing commits authored by your WORK email"
+            echo "               (@moov.ai) into a non-work repo is the exact"
+            echo "               mistake Wiz flagged previously."
+        fi
+        echo
+        echo "  Offending commits:"
+        # Print up to first 10 so the message stays readable.
+        n=${#violating_commits[@]}
+        max=$(( n > 10 ? 10 : n ))
+        for ((i=0; i<max; i++)); do
+            short="$(git rev-parse --short "${violating_commits[$i]}" 2>/dev/null || echo "${violating_commits[$i]:0:12}")"
+            echo "    $short  ${violating_emails[$i]}"
+        done
+        if (( n > max )); then
+            echo "    ... and $((n - max)) more"
+        fi
+        echo
+        echo "  To fix, rewrite the offending commits' author with:"
+        echo "    git rebase -i --root  # or a suitable base"
+        echo "    # in each pick line, switch to 'edit', then:"
+        echo "    git commit --amend --reset-author --no-edit"
+        echo "    git rebase --continue"
+        echo "  Or for a quick single-commit fix:"
+        echo "    git commit --amend --author=\"Mathieu Dupuis <CORRECT_EMAIL>\" --no-edit"
+    } >&2
+    exit 1
+fi
+
+exit 0
+
+# --- BEGIN BEADS INTEGRATION v1.0.3 ---
+# This section is managed by beads. Do not remove these markers.
+if command -v bd >/dev/null 2>&1; then
+  export BD_GIT_HOOK=1
+  _bd_timeout=${BEADS_HOOK_TIMEOUT:-300}
+  if command -v timeout >/dev/null 2>&1; then
+    timeout "$_bd_timeout" bd hooks run pre-push "$@"
+    _bd_exit=$?
+    if [ $_bd_exit -eq 124 ]; then
+      echo >&2 "beads: hook 'pre-push' timed out after ${_bd_timeout}s — continuing without beads"
+      _bd_exit=0
+    fi
+  else
+    bd hooks run pre-push "$@"
+    _bd_exit=$?
+  fi
+  if [ $_bd_exit -eq 3 ]; then
+    echo >&2 "beads: database not initialized — skipping hook 'pre-push'"
+    _bd_exit=0
+  fi
+  if [ $_bd_exit -ne 0 ]; then exit $_bd_exit; fi
+fi
+# --- END BEADS INTEGRATION v1.0.3 ---

@@ -1,0 +1,7 @@
+{
+  "database": "dolt",
+  "backend": "dolt",
+  "dolt_mode": "embedded",
+  "dolt_database": "metaswarm",
+  "project_id": "218f4336-88d7-4c96-b7b8-be927f46c666"
+}
